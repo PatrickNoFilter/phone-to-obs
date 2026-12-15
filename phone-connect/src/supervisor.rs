@@ -1,0 +1,388 @@
+//! Supervisor: keeps the phone connected to the OBS v4l2 pipelines.
+//!
+//! The supervisor waits for an authorized adb device (so it reconnects after a
+//! cable pull, a phone reboot or a lost authorization), re-creates the adb
+//! forward used by the camera feed, and restarts any stream process that dies.
+//!
+//!   screen:  scrcpy           -> /dev/video10 (+ phone mic into PulseAudio)
+//!   camera:  ffmpeg (RTSP/TCP) -> /dev/video11
+
+use std::env;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread::sleep;
+use std::time::Duration;
+
+pub const VIDEO_SCREEN: &str = "/dev/video10";
+pub const VIDEO_CAMERA: &str = "/dev/video11";
+const RTSP_PORT: &str = "8554";
+const LOCAL_PORT: &str = "8555";
+
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub screen: bool,
+    pub camera: bool,
+}
+
+pub enum Event {
+    Status(String),
+    Log(String),
+}
+
+type Tx = Sender<Event>;
+
+fn log(tx: &Tx, message: impl Into<String>) {
+    let _ = tx.send(Event::Log(message.into()));
+}
+
+fn status(tx: &Tx, message: impl Into<String>) {
+    let _ = tx.send(Event::Status(message.into()));
+}
+
+/// Sleep that returns `true` when the supervisor was asked to stop.
+fn sleep_or_stop(stop: &AtomicBool, duration: Duration) -> bool {
+    let step = Duration::from_millis(100);
+    let mut slept = Duration::ZERO;
+    while slept < duration {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        sleep(step.min(duration - slept));
+        slept += step;
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+struct Job {
+    name: &'static str,
+    program: String,
+    args: Vec<String>,
+    child: Option<Child>,
+}
+
+impl Job {
+    fn new(name: &'static str, program: &str, args: Vec<String>) -> Self {
+        Self { name, program: resolve_program(program), args, child: None }
+    }
+
+    fn spawn(&mut self, tx: &Tx) {
+        log(tx, format!("[{}] starting {}", self.name, self.program));
+        match Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => self.child = Some(child),
+            Err(err) => log(
+                tx,
+                format!("[{}] failed to start {}: {err}", self.name, self.program),
+            ),
+        }
+    }
+
+    fn poll(&mut self, tx: &Tx) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(code)) => {
+                    log(tx, format!("[{}] exited ({code})", self.name));
+                    self.child = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log(tx, format!("[{}] could not check process: {err}", self.name));
+                    self.child = None;
+                }
+            }
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.child.is_some()
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn resolve_program(program: &str) -> String {
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    // Systemd user units do not always have ~/.local/bin on PATH.
+    if let Some(home) = env::var_os("HOME") {
+        let candidate = Path::new(&home).join(".local/bin").join(program);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    program.to_string()
+}
+
+/// Parse `adb devices` output into (serial, state) pairs.
+fn parse_devices(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some(serial), Some(state)) => Some((serial.to_string(), state.to_string())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn adb_devices() -> Vec<(String, String)> {
+    match Command::new("adb").arg("devices").output() {
+        Ok(out) => parse_devices(&String::from_utf8_lossy(&out.stdout)),
+        Err(err) => {
+            eprintln!("could not run adb: {err}");
+            Vec::new()
+        }
+    }
+}
+
+fn wait_for_device(tx: &Tx, stop: &AtomicBool) -> bool {
+    status(tx, "Waiting for phone...");
+    log(tx, "waiting for the phone (USB debugging)...");
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let _ = Command::new("adb").arg("start-server").output();
+        let mut unauthorized = false;
+        for (serial, state) in adb_devices() {
+            match state.as_str() {
+                "device" => {
+                    status(tx, "Phone connected");
+                    log(tx, format!("phone connected: {serial}"));
+                    return true;
+                }
+                "unauthorized" => unauthorized = true,
+                other => log(tx, format!("phone {serial}: {other}")),
+            }
+        }
+        if unauthorized {
+            log(tx, "phone is not authorized - accept the USB debugging prompt on it");
+        }
+        if sleep_or_stop(stop, Duration::from_secs(2)) {
+            return false;
+        }
+    }
+}
+
+fn ensure_forward(tx: &Tx) {
+    let local = format!("tcp:{LOCAL_PORT}");
+    let remote = format!("tcp:{RTSP_PORT}");
+    match Command::new("adb").args(["forward", &local, &remote]).output() {
+        Ok(out) if out.status.success() => {
+            log(tx, format!("adb forward {local} -> {remote} ready"));
+        }
+        Ok(out) => log(
+            tx,
+            format!(
+                "adb forward failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ),
+        Err(err) => log(tx, format!("could not run adb: {err}")),
+    }
+}
+
+fn build_jobs(options: Options) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    if options.screen {
+        jobs.push(Job::new(
+            "screen",
+            "scrcpy",
+            vec![
+                format!("--v4l2-sink={VIDEO_SCREEN}"),
+                "--stay-awake".into(),
+                "--no-video-playback".into(),
+                "--audio-source=mic".into(),
+                "--max-size=1920".into(),
+            ],
+        ));
+    }
+    if options.camera {
+        jobs.push(Job::new(
+            "camera",
+            "ffmpeg",
+            vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "warning".into(),
+                "-fflags".into(),
+                "nobuffer".into(),
+                "-flags".into(),
+                "low_delay".into(),
+                "-rtsp_transport".into(),
+                "tcp".into(),
+                "-i".into(),
+                format!("rtsp://127.0.0.1:{LOCAL_PORT}/camera"),
+                "-f".into(),
+                "v4l2".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                VIDEO_CAMERA.into(),
+            ],
+        ));
+    }
+    jobs
+}
+
+fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
+    for (enabled, path) in [
+        (options.screen, VIDEO_SCREEN),
+        (options.camera, VIDEO_CAMERA),
+    ] {
+        if enabled && !Path::new(path).exists() {
+            log(
+                tx,
+                format!("warning: {path} is missing - load v4l2loopback first (see README)"),
+            );
+        }
+    }
+
+    let mut jobs = build_jobs(options);
+    while !stop.load(Ordering::SeqCst) {
+        if jobs.iter().any(|job| !job.running()) {
+            if !wait_for_device(tx, stop) {
+                break;
+            }
+            if options.camera {
+                ensure_forward(tx);
+            }
+            for job in jobs.iter_mut().filter(|job| !job.running()) {
+                job.spawn(tx);
+            }
+            if sleep_or_stop(stop, Duration::from_secs(2)) {
+                break;
+            }
+        }
+        if sleep_or_stop(stop, Duration::from_secs(1)) {
+            break;
+        }
+        for job in jobs.iter_mut() {
+            job.poll(tx);
+        }
+    }
+    for job in jobs.iter_mut() {
+        job.kill();
+    }
+    status(tx, "Stopped");
+    log(tx, "supervisor stopped");
+}
+
+/// Handle to a running supervisor thread.
+pub struct Controller {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Controller {
+    pub fn start(options: Options, tx: Tx) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || run(options, &thread_stop, &tx));
+        Self { stop, handle: Some(handle) }
+    }
+
+    /// Ask the supervisor to stop. The thread reports `Event::Status("Stopped")`
+    /// when its children are gone.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn parse_options(args: &[String]) -> Options {
+    let mut options = Options { screen: true, camera: true };
+    for arg in args {
+        match arg.as_str() {
+            "--screen-only" => options.camera = false,
+            "--camera-only" => options.screen = false,
+            _ => {}
+        }
+    }
+    options
+}
+
+pub fn print_help() {
+    println!(
+        "phone-connect - keep the phone connected to the OBS pipelines\n\
+         \n\
+         Usage: phone-connect [options]\n\
+         \n\
+         Without options the GTK window opens.\n\
+         \n\
+         Options:\n\
+         \x20 --headless      run the supervisor in the terminal (no window)\n\
+         \x20 --screen-only   only mirror the screen (scrcpy -> {VIDEO_SCREEN})\n\
+         \x20 --camera-only   only stream the camera (ffmpeg -> {VIDEO_CAMERA})\n\
+         \x20 -h, --help      show this help\n\
+         \n\
+         Waits for an authorized adb device, re-creates the adb forward for the\n\
+         camera RTSP feed and restarts a stream whenever it exits."
+    );
+}
+
+/// Terminal mode: run the supervisor and print its events until killed.
+pub fn run_cli(args: &[String]) {
+    let options = parse_options(args);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _controller = Controller::start(options, tx);
+    for event in rx {
+        match event {
+            Event::Status(text) => println!("== {text}"),
+            Event::Log(text) => println!("{text}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_devices;
+
+    #[test]
+    fn parses_adb_devices_output() {
+        let output = "List of devices attached\n\
+                      RR8R601HY6K\tdevice usb:1-4 product:a32xx\n\
+                      EMULATOR01\tunauthorized\n\
+                      \n";
+        let devices = parse_devices(output);
+        assert_eq!(
+            devices,
+            vec![
+                ("RR8R601HY6K".to_string(), "device".to_string()),
+                ("EMULATOR01".to_string(), "unauthorized".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_empty_output() {
+        assert!(parse_devices("List of devices attached\n\n").is_empty());
+    }
+}
