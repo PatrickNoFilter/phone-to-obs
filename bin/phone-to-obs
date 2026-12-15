@@ -13,8 +13,9 @@ command -v scrcpy >/dev/null || { echo "scrcpy missing: ~/.local/bin/scrcpy"; ex
 
 # 1. v4l2 loopback device
 if [ ! -e "$VIDEO_DEV" ]; then
-  sudo modprobe v4l2loopback video_nr=10 card_label=Phone exclusive_caps=1
-  sudo chmod 666 "$VIDEO_DEV"
+  echo "$VIDEO_DEV is missing. Load v4l2loopback first:" >&2
+  echo "  sudo modprobe v4l2loopback" >&2
+  exit 1
 fi
 # repeat the last frame at the negotiated fps so OBS doesn't starve on a static screen
 v4l2-ctl -d "$VIDEO_DEV" -c sustain_framerate=1 >/dev/null 2>&1 || true

@@ -85,6 +85,24 @@ journalctl --user -u phone-stream -u phone-camera -f
 The phone must be unlocked and USB debugging authorized. The scripts pass
 `--stay-awake` so the device does not sleep while streaming.
 
+## phone-connect (Rust supervisor)
+
+`phone-connect/` is a small Rust supervisor that keeps the phone connected:
+
+```bash
+cd phone-connect
+cargo build --release
+./target/release/phone-connect              # screen + camera
+./target/release/phone-connect --screen-only
+./target/release/phone-connect --camera-only
+```
+
+It waits for an authorized adb device (so it reconnects after a cable pull,
+phone reboot or an authorization prompt), re-creates `adb forward tcp:8555
+tcp:8554` and restarts scrcpy or ffmpeg whenever they exit. Use it instead of
+the systemd units if you want automatic reconnects; it expects
+`/dev/video10` and `/dev/video11` to exist already.
+
 ## Troubleshooting notes
 
 - **Black or garbled preview after restarting the stream:** OBS negotiated the
