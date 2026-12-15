@@ -1,0 +1,11 @@
+[Unit]
+Description=Phone screen and mic into OBS (scrcpy)
+After=graphical-session.target
+
+[Service]
+ExecStart=/home/desktop/.local/bin/phone-to-obs
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

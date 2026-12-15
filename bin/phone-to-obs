@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Stream the phone screen + phone mic into OBS.
+#   screen -> /dev/video10 (v4l2loopback)  -> OBS "Video Capture Device"
+#   mic    -> phone_obs sink (PulseAudio)  -> OBS "Audio Output Capture"
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+VIDEO_DEV=/dev/video10
+SINK=phone_obs
+
+command -v adb    >/dev/null || { echo "adb missing:    sudo apt install adb"; exit 1; }
+command -v scrcpy >/dev/null || { echo "scrcpy missing: ~/.local/bin/scrcpy"; exit 1; }
+
+# 1. v4l2 loopback device
+if [ ! -e "$VIDEO_DEV" ]; then
+  sudo modprobe v4l2loopback video_nr=10 card_label=Phone exclusive_caps=1
+  sudo chmod 666 "$VIDEO_DEV"
+fi
+# repeat the last frame at the negotiated fps so OBS doesn't starve on a static screen
+v4l2-ctl -d "$VIDEO_DEV" -c sustain_framerate=1 >/dev/null 2>&1 || true
+
+# 2. require an authorized phone
+adb start-server >/dev/null 2>&1 || true
+if ! adb devices | awk '$2 == "device" { found = 1 } END { exit !found }'; then
+  echo "Phone not authorized." >&2
+  echo "Unlock the phone and accept the 'Allow USB debugging' prompt, then retry." >&2
+  exit 1
+fi
+
+# 3. dedicated audio sink so OBS captures the phone mic alone (no desktop audio, no feedback)
+if ! pactl list short sinks | grep -q "$SINK"; then
+  pactl load-module module-null-sink sink_name="$SINK" \
+    sink_properties=device.description=PhoneMic >/dev/null
+fi
+
+# 4. stream: screen -> v4l2, mic -> scrcpy audio stream
+scrcpy \
+  --v4l2-sink="$VIDEO_DEV" \
+  --stay-awake \
+  --no-video-playback \
+  --audio-source=mic \
+  --max-size=1920 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' INT TERM
+
+# scrcpy's audio stream ignores PULSE_SINK, so move it to the phone sink once it appears
+idx=""
+for _ in $(seq 1 50); do
+  idx=$(pactl list sink-inputs | awk '
+    /Sink Input #/ { id = substr($3, 2) }
+    /application.name = "scrcpy"/ { print id }' | head -1)
+  [ -n "$idx" ] && break
+  sleep 0.2
+done
+if [ -n "$idx" ]; then
+  pactl move-sink-input "$idx" "$SINK"
+else
+  echo "warning: could not find scrcpy audio stream; OBS mic capture may be silent" >&2
+fi
+
+wait "$pid"

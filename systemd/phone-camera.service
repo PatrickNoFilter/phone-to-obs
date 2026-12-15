@@ -1,0 +1,12 @@
+[Unit]
+Description=Phone camera RTSP to v4l2 (TCP over USB)
+After=phone-stream.service
+
+[Service]
+ExecStartPre=/usr/bin/adb forward tcp:8555 tcp:8554
+ExecStart=/usr/bin/ffmpeg -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -rtsp_transport tcp -i rtsp://127.0.0.1:8555/camera -f v4l2 -pix_fmt yuv420p /dev/video11
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
