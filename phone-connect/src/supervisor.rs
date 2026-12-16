@@ -8,6 +8,7 @@
 //!   camera:  ffmpeg (RTSP/TCP) -> /dev/video11
 
 use std::env;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,9 +74,30 @@ impl Job {
         match Command::new(&self.program)
             .args(&self.args)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
         {
-            Ok(child) => self.child = Some(child),
+            Ok(mut child) => {
+                // Forward the child's output to the UI log instead of losing it
+                // in a GUI launch where there is no terminal.
+                for stream in [
+                    child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                    child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let name = self.name;
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                            log(&tx, format!("[{name}] {line}"));
+                        }
+                    });
+                }
+                self.child = Some(child);
+            }
             Err(err) => log(
                 tx,
                 format!("[{}] failed to start {}: {err}", self.name, self.program),
@@ -244,6 +266,18 @@ fn build_jobs(options: Options) -> Vec<Job> {
     jobs
 }
 
+fn background_services_active() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "phone-stream", "phone-camera"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.trim() == "active")
+        })
+        .unwrap_or(false)
+}
+
 fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
     for (enabled, path) in [
         (options.screen, VIDEO_SCREEN),
@@ -258,8 +292,20 @@ fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
     }
 
     let mut jobs = build_jobs(options);
+    let mut backoff = Duration::from_secs(1);
+    let mut stable_since = None;
+    let mut warned_services = false;
     while !stop.load(Ordering::SeqCst) {
         if jobs.iter().any(|job| !job.running()) {
+            stable_since = None;
+            if !warned_services && background_services_active() {
+                log(
+                    tx,
+                    "background services are active and hold the video devices - \
+                     stop them: systemctl --user stop phone-stream phone-camera",
+                );
+                warned_services = true;
+            }
             if !wait_for_device(tx, stop) {
                 break;
             }
@@ -269,8 +315,14 @@ fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
             for job in jobs.iter_mut().filter(|job| !job.running()) {
                 job.spawn(tx);
             }
-            if sleep_or_stop(stop, Duration::from_secs(2)) {
+            if sleep_or_stop(stop, backoff) {
                 break;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        } else {
+            let since = *stable_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > Duration::from_secs(20) {
+                backoff = Duration::from_secs(1);
             }
         }
         if sleep_or_stop(stop, Duration::from_secs(1)) {
@@ -297,7 +349,16 @@ impl Controller {
     pub fn start(options: Options, tx: Tx) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || run(options, &thread_stop, &tx));
+        let thread_tx = tx.clone();
+        let handle = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(options, &thread_stop, &thread_tx)
+            }));
+            if result.is_err() {
+                log(&thread_tx, "supervisor crashed unexpectedly");
+                status(&thread_tx, "Stopped");
+            }
+        });
         Self { stop, handle: Some(handle) }
     }
 
