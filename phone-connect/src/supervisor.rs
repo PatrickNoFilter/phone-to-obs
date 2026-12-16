@@ -354,6 +354,83 @@ fn release_devices(tx: &Tx, options: Options) {
     }
 }
 
+/// Index of the phone_obs null sink, creating it if needed.
+fn ensure_phone_sink(tx: &Tx) -> Option<u32> {
+    let find = || -> Option<u32> {
+        let out = Command::new("pactl").args(["list", "short", "sinks"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut fields = line.split('\t');
+            if let (Some(index), Some(name)) = (fields.next(), fields.next()) {
+                if name == "phone_obs" {
+                    return index.parse().ok();
+                }
+            }
+        }
+        None
+    };
+    if let Some(index) = find() {
+        return Some(index);
+    }
+    log(tx, "creating phone_obs audio sink");
+    let _ = Command::new("pactl")
+        .args([
+            "load-module",
+            "module-null-sink",
+            "sink_name=phone_obs",
+            "sink_properties=device.description=PhoneMic",
+        ])
+        .output();
+    sleep(Duration::from_millis(300));
+    find()
+}
+
+/// Parse `pactl list sink-inputs` into (sink-input index, sink index, application name).
+fn parse_sink_inputs(text: &str) -> Vec<(u32, u32, String)> {
+    let mut inputs = Vec::new();
+    let mut current: Option<u32> = None;
+    let mut sink: Option<u32> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Sink Input #") {
+            current = rest.parse().ok();
+            sink = None;
+        } else if let Some(rest) = line.strip_prefix("Sink: ") {
+            sink = rest.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("application.name = ") {
+            if let (Some(index), Some(sink)) = (current, sink) {
+                inputs.push((index, sink, rest.trim_matches('"').to_string()));
+            }
+        }
+    }
+    inputs
+}
+
+/// Move scrcpy's audio stream into the phone_obs sink so OBS can capture it.
+fn route_phone_mic(tx: &Tx, target_sink: u32) {
+    for _ in 0..25 {
+        let Ok(out) = Command::new("pactl").args(["list", "sink-inputs"]).output() else {
+            return;
+        };
+        let inputs = parse_sink_inputs(&String::from_utf8_lossy(&out.stdout));
+        if let Some((index, sink, _)) = inputs.iter().find(|(_, _, name)| name == "scrcpy") {
+            if *sink != target_sink {
+                log(tx, format!("routing scrcpy audio (sink-input {index}) to phone_obs"));
+                let _ = Command::new("pactl")
+                    .args([
+                        "move-sink-input",
+                        &index.to_string(),
+                        &target_sink.to_string(),
+                    ])
+                    .status();
+            }
+            return;
+        }
+        sleep(Duration::from_millis(200));
+    }
+    log(tx, "could not find the scrcpy audio stream to route into phone_obs");
+}
+
 fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
     for (enabled, path) in [
         (options.screen, VIDEO_SCREEN),
@@ -393,6 +470,11 @@ fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
             }
             for job in jobs.iter_mut().filter(|job| !job.running()) {
                 job.spawn(tx);
+            }
+            if options.screen {
+                if let Some(sink) = ensure_phone_sink(tx) {
+                    route_phone_mic(tx, sink);
+                }
             }
             if sleep_or_stop(stop, backoff) {
                 break;
@@ -505,7 +587,7 @@ pub fn run_cli(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_devices;
+    use super::{parse_devices, parse_sink_inputs};
 
     #[test]
     fn parses_adb_devices_output() {
@@ -526,5 +608,23 @@ mod tests {
     #[test]
     fn ignores_empty_output() {
         assert!(parse_devices("List of devices attached\n\n").is_empty());
+    }
+
+    #[test]
+    fn parses_sink_inputs() {
+        let text = "Sink Input #89\n\
+                    \tSink: 0\n\
+                    \tMute: no\n\
+                    \t\tapplication.name = \"scrcpy\"\n\
+                    Sink Input #90\n\
+                    \tSink: 1\n\
+                    \t\tapplication.name = \"Celluloid\"\n";
+        assert_eq!(
+            parse_sink_inputs(text),
+            vec![
+                (89, 0, "scrcpy".to_string()),
+                (90, 1, "Celluloid".to_string()),
+            ]
+        );
     }
 }
