@@ -1,6 +1,6 @@
 [package]
 name = "phone-connect"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Keep an Android phone connected to the OBS v4l2 pipelines"
 license = "MIT"

@@ -26,6 +26,8 @@ const LOCAL_PORT: &str = "8555";
 pub struct Options {
     pub screen: bool,
     pub camera: bool,
+    /// Stop background services and kill processes holding the video devices.
+    pub takeover: bool,
 }
 
 pub enum Event {
@@ -278,6 +280,80 @@ fn background_services_active() -> bool {
         .unwrap_or(false)
 }
 
+/// Processes that have `device` open, as (pid, name).
+fn device_holders(device: &str) -> Vec<(u32, String)> {
+    let Ok(target) = std::fs::canonicalize(device) else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue; // not our process or kernel thread
+        };
+        let holds = fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path())
+                .map(|link| link == target)
+                .unwrap_or(false)
+        });
+        if holds {
+            let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            holders.push((pid, name));
+        }
+    }
+    holders.sort();
+    holders.dedup();
+    holders
+}
+
+/// Stop the systemd pipelines and kill anything holding the video devices.
+/// OBS counts as a holder: as a reader it blocks the loopback writer.
+fn release_devices(tx: &Tx, options: Options) {
+    if background_services_active() {
+        log(tx, "stopping background services phone-stream/phone-camera");
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", "phone-stream", "phone-camera"])
+            .output();
+        sleep(Duration::from_secs(1));
+    }
+
+    let own_pid = std::process::id();
+    let mut victims = Vec::new();
+    for device in [
+        options.screen.then_some(VIDEO_SCREEN),
+        options.camera.then_some(VIDEO_CAMERA),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (pid, name) in device_holders(device) {
+            if pid != own_pid {
+                log(tx, format!("stopping {name} (pid {pid}) holding {device}"));
+                let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                victims.push(pid);
+            }
+        }
+    }
+    if !victims.is_empty() {
+        sleep(Duration::from_millis(800));
+        for pid in victims {
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                log(tx, format!("force killing pid {pid}"));
+                let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            }
+        }
+        sleep(Duration::from_millis(300));
+    }
+}
+
 fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
     for (enabled, path) in [
         (options.screen, VIDEO_SCREEN),
@@ -292,13 +368,16 @@ fn run(options: Options, stop: &AtomicBool, tx: &Tx) {
     }
 
     let mut jobs = build_jobs(options);
+    if options.takeover {
+        release_devices(tx, options);
+    }
     let mut backoff = Duration::from_secs(1);
     let mut stable_since = None;
     let mut warned_services = false;
     while !stop.load(Ordering::SeqCst) {
         if jobs.iter().any(|job| !job.running()) {
             stable_since = None;
-            if !warned_services && background_services_active() {
+            if !options.takeover && !warned_services && background_services_active() {
                 log(
                     tx,
                     "background services are active and hold the video devices - \
@@ -379,11 +458,12 @@ impl Drop for Controller {
 }
 
 pub fn parse_options(args: &[String]) -> Options {
-    let mut options = Options { screen: true, camera: true };
+    let mut options = Options { screen: true, camera: true, takeover: true };
     for arg in args {
         match arg.as_str() {
             "--screen-only" => options.camera = false,
             "--camera-only" => options.screen = false,
+            "--no-takeover" => options.takeover = false,
             _ => {}
         }
     }
@@ -402,6 +482,7 @@ pub fn print_help() {
          \x20 --headless      run the supervisor in the terminal (no window)\n\
          \x20 --screen-only   only mirror the screen (scrcpy -> {VIDEO_SCREEN})\n\
          \x20 --camera-only   only stream the camera (ffmpeg -> {VIDEO_CAMERA})\n\
+         \x20 --no-takeover   do not stop services or kill processes holding the devices\n\
          \x20 -h, --help      show this help\n\
          \n\
          Waits for an authorized adb device, re-creates the adb forward for the\n\

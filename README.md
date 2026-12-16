@@ -99,6 +99,10 @@ cargo build --release
 ```
 
 The window has screen/camera toggles, Start/Stop buttons and a log view.
+On Start it can take over the video devices: stop `phone-stream`/`phone-camera`
+and kill processes holding `/dev/video10`/`/dev/video11` (including OBS, which
+blocks the loopback writer as a reader). Uncheck "Take over video devices" or
+pass `--no-takeover` to keep the devices untouched.
 The supervisor waits for an authorized adb device (so it reconnects after a
 cable pull, phone reboot or an authorization prompt), re-creates
 `adb forward tcp:8555 tcp:8554` and restarts scrcpy or ffmpeg whenever they

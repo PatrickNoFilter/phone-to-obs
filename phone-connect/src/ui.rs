@@ -30,8 +30,14 @@ pub fn run() {
     screen.set_active(true);
     let camera = gtk::CheckButton::with_label("Camera (ffmpeg → /dev/video11)");
     camera.set_active(true);
+    let takeover = gtk::CheckButton::with_label("Take over video devices");
+    takeover.set_active(true);
+    takeover.set_tooltip_text(Some(
+        "Stop phone-stream/phone-camera and kill processes holding /dev/video10/11 (including OBS)",
+    ));
     options_box.pack_start(&screen, false, false, 0);
     options_box.pack_start(&camera, false, false, 0);
+    options_box.pack_start(&takeover, false, false, 0);
     vbox.pack_start(&options_box, false, false, 0);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -65,8 +71,13 @@ pub fn run() {
         let stop_button = stop.clone();
         let screen = screen.clone();
         let camera = camera.clone();
+        let takeover = takeover.clone();
         start.connect_clicked(move |start_button| {
-            let options = Options { screen: screen.is_active(), camera: camera.is_active() };
+            let options = Options {
+                screen: screen.is_active(),
+                camera: camera.is_active(),
+                takeover: takeover.is_active(),
+            };
             if !options.screen && !options.camera {
                 status.set_text("Select screen, camera or both");
                 return;
@@ -79,6 +90,7 @@ pub fn run() {
             stop_button.set_sensitive(true);
             screen.set_sensitive(false);
             camera.set_sensitive(false);
+            takeover.set_sensitive(false);
         });
     }
 
@@ -104,6 +116,7 @@ pub fn run() {
         let stop = stop.clone();
         let screen = screen.clone();
         let camera = camera.clone();
+        let takeover = takeover.clone();
         gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
             let events: Vec<Event> = {
                 let guard = receiver.borrow();
@@ -127,6 +140,7 @@ pub fn run() {
                             stop.set_sensitive(false);
                             screen.set_sensitive(true);
                             camera.set_sensitive(true);
+                            takeover.set_sensitive(true);
                             *receiver.borrow_mut() = None;
                             *controller.borrow_mut() = None;
                         }
